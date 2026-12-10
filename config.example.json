@@ -1,0 +1,13 @@
+{
+  "bindings": {
+    "f": "/Applications/Google Chrome.app",
+    "e": "/Applications/Safari.app",
+    "r": "/System/Library/CoreServices/Finder.app",
+    "t": "/System/Applications/Utilities/Terminal.app",
+    "v": "/Applications/Visual Studio Code.app",
+    "c": "/System/Applications/Notes.app",
+    "w": "/System/Applications/Preview.app",
+    "m": "/System/Applications/Music.app"
+  },
+  "hyperPassthroughKeys": []
+}

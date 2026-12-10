@@ -1,0 +1,211 @@
+#!/bin/zsh
+set -euo pipefail
+
+VERSION="1.0.0"
+APP_PATH="${CAPSSWITCH_APP_PATH:-${HOME}/Applications/CapsSwitch.app}"
+CONFIG_PATH="${CAPSSWITCH_CONFIG:-${HOME}/.config/capsswitch/config.json}"
+DATA_DIR="${HOME}/.local/share/capsswitch"
+STATE_PATH="${DATA_DIR}/state.json"
+
+cmd="${1:-status}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+  status)
+    /usr/bin/python3 - "$STATE_PATH" "$CONFIG_PATH" "$VERSION" <<'PY'
+import json, os, subprocess, sys
+
+state_path, cfg_path, version = sys.argv[1], sys.argv[2], sys.argv[3]
+pid = None
+rss_kb = 0
+try:
+    out = subprocess.check_output(["/usr/bin/pgrep", "-x", "CapsSwitch"], text=True).strip()
+    if out:
+        pid = int(out.splitlines()[0])
+        rss_kb = int(subprocess.check_output(["/bin/ps", "-o", "rss=", "-p", str(pid)], text=True).strip() or "0")
+except Exception:
+    pass
+
+state = {}
+if os.path.exists(state_path):
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except Exception:
+        pass
+
+ax_ok = bool(state.get("accessibility_granted", False)) and state.get("status") == "active"
+run_str = f"running (PID {pid}, {rss_kb/1024:.1f} MB RSS)" if pid else "stopped"
+perm_str = (
+    f"active ({state.get('tap_level', 'cghidEventTap')})"
+    if ax_ok
+    else "waiting for Accessibility permission (run: capsswitch grant)"
+)
+print(f"CapsSwitch v{state.get('version', version)}: {run_str}")
+print(f"Event tap:      {perm_str}")
+print(f"Bindings:       {state.get('bindings_count', 0)} keys | Session switches: {state.get('switch_count', 0)}")
+print(f"Config path:    {cfg_path}")
+PY
+    ;;
+
+  list)
+    /usr/bin/python3 - "$CONFIG_PATH" <<'PY'
+import json, os, sys
+
+cfg_path = sys.argv[1]
+if not os.path.exists(cfg_path):
+    print(f"Config file not found: {cfg_path}", file=sys.stderr)
+    sys.exit(1)
+
+with open(cfg_path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+bindings = cfg.get("bindings", {})
+print(f"Caps + Key bindings ({len(bindings)}):")
+for k, p in sorted(bindings.items()):
+    print(f"  Caps + {k.upper():<5} ->  {p}")
+
+passthrough = cfg.get("hyperPassthroughKeys", [])
+if passthrough:
+    print(f"\nHyper passthrough keys: {', '.join(k.upper() for k in passthrough)}")
+PY
+    ;;
+
+  bind)
+    if [ "$#" -lt 2 ]; then
+      echo "Usage: capsswitch bind <key> <AppName | /path/to/App.app>" >&2
+      echo "Example: capsswitch bind f \"Google Chrome\"" >&2
+      echo "Example: capsswitch bind v \"/Applications/Visual Studio Code.app\"" >&2
+      exit 1
+    fi
+    /usr/bin/python3 - "$CONFIG_PATH" "$1" "$2" <<'PY'
+import json, os, sys
+
+cfg_path, raw_key, raw_app = sys.argv[1], sys.argv[2].lower().strip(), sys.argv[3].strip()
+
+def resolve_app_path(spec: str) -> str:
+    expanded = os.path.expanduser(spec)
+    if expanded.endswith(".app") and os.path.exists(expanded):
+        return spec if spec.startswith("~/") else expanded
+    name = spec if spec.endswith(".app") else f"{spec}.app"
+    search_dirs = [
+        "/Applications",
+        "/System/Applications",
+        "/System/Applications/Utilities",
+        "/System/Library/CoreServices",
+        os.path.expanduser("~/Applications"),
+    ]
+    for d in search_dirs:
+        candidate = os.path.join(d, name)
+        if os.path.exists(candidate):
+            return candidate
+    return spec
+
+app_path = resolve_app_path(raw_app)
+if not os.path.exists(os.path.expanduser(app_path)):
+    print(f"Warning: path does not exist ({app_path}), writing binding anyway.", file=sys.stderr)
+
+os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+if os.path.exists(cfg_path):
+    with open(cfg_path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+else:
+    cfg = {"bindings": {}, "hyperPassthroughKeys": []}
+
+cfg.setdefault("bindings", {})[raw_key] = app_path
+with open(cfg_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+
+print(f"Bound Caps + {raw_key.upper()} -> {app_path} (hot-reloaded automatically)")
+PY
+    ;;
+
+  unbind)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: capsswitch unbind <key>" >&2
+      exit 1
+    fi
+    /usr/bin/python3 - "$CONFIG_PATH" "$1" <<'PY'
+import json, os, sys
+
+cfg_path, key = sys.argv[1], sys.argv[2].lower().strip()
+if not os.path.exists(cfg_path):
+    print(f"Config file not found: {cfg_path}", file=sys.stderr)
+    sys.exit(1)
+
+with open(cfg_path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+removed = cfg.get("bindings", {}).pop(key, None)
+with open(cfg_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+
+if removed:
+    print(f"Removed Caps + {key.upper()} ({removed})")
+else:
+    print(f"No binding found for key: {key}")
+PY
+    ;;
+
+  edit)
+    if [ -n "${EDITOR:-}" ]; then
+      exec "$EDITOR" "$CONFIG_PATH"
+    else
+      /usr/bin/open -t "$CONFIG_PATH"
+    fi
+    ;;
+
+  grant)
+    rm -f "${DATA_DIR}/.ax_prompted"
+    /usr/bin/killall CapsSwitch 2>/dev/null || true
+    /bin/sleep 0.3
+    /usr/bin/open -gja "$APP_PATH"
+    /bin/sleep 0.5
+    /usr/bin/open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" || true
+    echo "Enable CapsSwitch in System Settings -> Privacy & Security -> Accessibility."
+    ;;
+
+  start)
+    /usr/bin/open -gja "$APP_PATH"
+    echo "CapsSwitch started."
+    ;;
+
+  stop)
+    /usr/bin/killall CapsSwitch 2>/dev/null || true
+    echo "CapsSwitch stopped."
+    ;;
+
+  restart)
+    /usr/bin/killall CapsSwitch 2>/dev/null || true
+    /bin/sleep 0.3
+    /usr/bin/open -gja "$APP_PATH"
+    echo "CapsSwitch restarted."
+    ;;
+
+  version|-v|--version)
+    echo "capsswitch ${VERSION}"
+    ;;
+
+  help|-h|--help)
+    cat <<EOF
+Usage: capsswitch <command>
+
+Commands:
+  status                    Show running status, memory usage, and permission state
+  list                      List all Caps + Key bindings
+  bind <key> <app>          Bind a key to an app name or .app path (hot-reloaded)
+  unbind <key>              Remove a key binding
+  edit                      Open config.json in \$EDITOR (or default text editor)
+  grant                     Open macOS Accessibility settings to grant permission
+  start | stop | restart    Control the CapsSwitch background app
+  version                   Print version
+EOF
+    ;;
+
+  *)
+    echo "Unknown command: $cmd (run 'capsswitch help' for usage)" >&2
+    exit 1
+    ;;
+esac
